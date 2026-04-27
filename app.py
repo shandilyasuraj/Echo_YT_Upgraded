@@ -6,11 +6,19 @@ import logging
 import hashlib
 from urllib.parse import urlparse, parse_qs
 from dotenv import load_dotenv
-from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled, NoTranscriptFound
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+import yt_dlp
+from groq import Groq
+
+# Modern LangChain Imports
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain.chains import ConversationalRetrievalChain
+from langchain.chains import create_retrieval_chain, create_history_aware_retriever
+from langchain.chains.combine_documents import create_stuff_documents_chain
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.messages import HumanMessage, AIMessage
+
 from gtts import gTTS
 from io import BytesIO
 
@@ -18,8 +26,8 @@ from io import BytesIO
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 200
 MAX_AUDIO_CHARS = 1500
-MODEL_NAME = "gemini-2.5-flash-latest"  
-EMBEDDING_MODEL = "models/embedding-001"
+MODEL_NAME = "gemini-2.5-flash"  
+EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 VECTOR_STORE_DIR = "faiss_cache"
 
 # Configure logging
@@ -29,8 +37,14 @@ logger = logging.getLogger(__name__)
 # Load and Validate Environment
 load_dotenv()
 if not os.getenv("GOOGLE_API_KEY"):
-    st.error("🚨 Missing GOOGLE_API_KEY in environment variables. Please check your .env file.")
+    st.error("🚨 Missing GOOGLE_API_KEY in environment variables.")
     st.stop()
+if not os.getenv("GROQ_API_KEY"):
+    st.error("🚨 Missing GROQ_API_KEY in environment variables.")
+    st.stop()
+
+# Initialize API Clients
+groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
 
 # Streamlit config
 st.set_page_config(page_title="EchoYT Summary Chatbot", layout="centered")
@@ -83,31 +97,45 @@ def extract_video_id(url):
         logger.error(f"URL parsing error: {e}")
     return None
 
-def get_transcript_with_retry(video_id, retries=3):
-    """Fetch transcript with translation fallback and rate limit retries."""
-    for attempt in range(retries):
-        try:
-            transcript_list = YouTubeTranscriptApi.list_transcripts(video_id)
-            
-            try:
-                transcript = transcript_list.find_transcript(['en', 'en-US', 'en-GB'])
-            except NoTranscriptFound:
-                transcript = next(iter(transcript_list))
-                if not transcript.language_code.startswith('en'):
-                    logger.info(f"Translating transcript from {transcript.language_code} to en")
-                    transcript = transcript.translate('en')
-            
-            transcript_data = transcript.fetch()
-            return " ".join(entry['text'] for entry in transcript_data)
-            
-        except TranscriptsDisabled:
-            return "ERROR: Transcripts are disabled for this video."
-        except Exception as e:
-            if attempt == retries - 1:
-                logger.error(f"Final transcript fetch failure: {e}")
-                return "ERROR: Could not fetch transcript. Please try another video."
-            time.sleep(2)
-    return None
+def extract_audio(video_url):
+    """Downloads the smallest raw audio format (m4a)."""
+    temp_filename = "temp_audio.m4a"
+    
+    if os.path.exists(temp_filename):
+        os.remove(temp_filename)
+        
+    ydl_opts = {
+        'format': 'm4a/bestaudio/best',
+        'outtmpl': temp_filename,
+        'quiet': False, # Kept False so you can see any IP blocks in terminal
+        'no_warnings': False
+    }
+    
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([video_url])
+        return temp_filename
+    except Exception as e:
+        logger.error(f"Audio extraction failed: {e}")
+        return None
+
+def transcribe_with_groq(file_path):
+    """Sends the audio file to Groq's Whisper API."""
+    try:
+        with open(file_path, "rb") as file:
+            transcription = groq_client.audio.transcriptions.create(
+                file=(file_path, file.read()),
+                model="whisper-large-v3",
+                response_format="text", 
+                language="en"
+            )
+        os.remove(file_path)
+        return transcription
+    except Exception as e:
+        logger.error(f"Groq transcription failed: {e}")
+        if os.path.exists(file_path):
+            os.remove(file_path)
+        return "ERROR: Could not transcribe video audio."
 
 def generate_safe_audio(text):
     """Generate TTS ending at a clean sentence boundary."""
@@ -132,42 +160,49 @@ def generate_safe_audio(text):
         return None
 
 def process_video(video_id):
-    """Process and cache vector store with version-aware cache invalidation."""
+    """Process audio with Groq, cache vector store, and setup LCEL chains."""
     progress_bar = st.progress(0)
     status_text = st.empty()
     
     try:
         logger.info(f"Processing video ID: {video_id}")
         
-        # Hash config for cache invalidation
         config_string = f"{EMBEDDING_MODEL}_{CHUNK_SIZE}_{CHUNK_OVERLAP}"
         config_hash = hashlib.md5(config_string.encode()).hexdigest()[:8]
         cache_path = os.path.join(VECTOR_STORE_DIR, f"{video_id}_{config_hash}")
         
-        embeddings = GoogleGenerativeAIEmbeddings(model=EMBEDDING_MODEL)
+        embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
         
-        # Load from cache if valid
         if os.path.exists(cache_path):
             status_text.text("📦 Loading from cache...")
-            # Note: Safe here as we solely control the creation of these local cache files.
             vector_store = FAISS.load_local(cache_path, embeddings, allow_dangerous_deserialization=True)
             progress_bar.progress(60)
         else:
-            status_text.text("🎬 Fetching video transcript...")
+            status_text.text("🎬 Downloading audio from YouTube...")
             progress_bar.progress(20)
-            transcript = get_transcript_with_retry(video_id)
             
-            if not transcript or transcript.startswith("ERROR"):
+            full_url = f"https://www.youtube.com/watch?v={video_id}"
+            audio_file_path = extract_audio(full_url)
+            
+            if not audio_file_path:
+                st.error("❌ Failed to extract audio. The video might be age-restricted or private.")
+                return False
+                
+            status_text.text("🤖 Groq Whisper is transcribing (this is fast!)...")
+            progress_bar.progress(40)
+            transcript = transcribe_with_groq(audio_file_path)
+            
+            if transcript.startswith("ERROR"):
                 st.error(f"❌ {transcript}")
                 return False
                 
             status_text.text("📝 Processing and chunking transcript...")
-            progress_bar.progress(40)
+            progress_bar.progress(60)
             splitter = RecursiveCharacterTextSplitter(chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
             chunks = splitter.create_documents([transcript])
             
             status_text.text("🧠 Creating embeddings with Gemini...")
-            progress_bar.progress(60)
+            progress_bar.progress(80)
             vector_store = FAISS.from_documents(chunks, embeddings)
             
             os.makedirs(VECTOR_STORE_DIR, exist_ok=True)
@@ -175,14 +210,27 @@ def process_video(video_id):
             
         retriever = vector_store.as_retriever(search_kwargs={"k": 4})
         
-        status_text.text("⚡ Setting up Gemini AI assistant...")
-        progress_bar.progress(80)
+        status_text.text("⚡ Setting up AI assistant...")
+        progress_bar.progress(90)
         
-        qa_chain = ConversationalRetrievalChain.from_llm(
-            llm=ChatGoogleGenerativeAI(model=MODEL_NAME, temperature=0.7),
-            retriever=retriever,
-            return_source_documents=True
-        )
+        # --- NEW LCEL ARCHITECTURE ---
+        llm = ChatGoogleGenerativeAI(model=MODEL_NAME, temperature=0.7)
+        
+        contextualize_q_prompt = ChatPromptTemplate.from_messages([
+            ("system", "Given a chat history and the latest user question which might reference context in the chat history, formulate a standalone question which can be understood without the chat history. Do NOT answer the question, just reformulate it if needed and otherwise return it as is."),
+            MessagesPlaceholder("chat_history"),
+            ("human", "{input}"),
+        ])
+        history_aware_retriever = create_history_aware_retriever(llm, retriever, contextualize_q_prompt)
+        
+        qa_prompt = ChatPromptTemplate.from_messages([
+            ("system", "You are a helpful assistant for question-answering tasks. Use the following pieces of retrieved context to answer the question. If you don't know the answer, say that you don't know.\n\n{context}"),
+            MessagesPlaceholder("chat_history"),
+            ("human", "{input}"),
+        ])
+        question_answer_chain = create_stuff_documents_chain(llm, qa_prompt)
+        qa_chain = create_retrieval_chain(history_aware_retriever, question_answer_chain)
+        # -----------------------------
         
         progress_bar.progress(100)
         status_text.text("✅ Ready to chat!")
@@ -251,19 +299,23 @@ if st.session_state.ready:
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
                 answer = None
-                # Add retry logic for LLM invocations to handle rate limits
                 for attempt in range(3):
                     try:
+                        # Convert history tuples to strict LCEL message objects
+                        lc_history = []
+                        for hq, ha in st.session_state.llm_history:
+                            lc_history.extend([HumanMessage(content=hq), AIMessage(content=ha)])
+                            
                         answer_data = st.session_state.qa_chain.invoke({
-                            "question": user_question,
-                            "chat_history": st.session_state.llm_history
+                            "input": user_question,
+                            "chat_history": lc_history
                         })
                         answer = answer_data["answer"]
                         break
                     except Exception as e:
                         if attempt == 2:
-                            logger.error(f"Chat generation failed after 3 attempts: {e}")
-                            st.error("Failed to generate an answer. The API might be rate-limited, please try again in a moment.")
+                            logger.error(f"Chat generation failed: {e}")
+                            st.error("Failed to generate an answer. The API might be rate-limited, please try again.")
                         time.sleep(2)
                 
                 if answer:
